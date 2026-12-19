@@ -1,0 +1,93 @@
+name: SERPA scope
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  issue_comment:
+    types: [created, edited, deleted]
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: write
+concurrency:
+  group: serpa-scope-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  scope:
+    if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && github.event.comment.user.login == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verificar sem executar código da PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json, os, re, urllib.request as http
+          from pathlib import Path
+          
+          def enforce(pr, files, comments, owner):
+              base, head = pr['base']['sha'], pr['head']['sha']
+              if not files or len(files) != pr['changed_files'] or len(files)>3000:
+                  raise ValueError('Diff incompleto')
+              paths = {f['filename'] for f in files}
+              paths.update(f['previous_filename'] for f in files if 'previous_filename' in f)
+              reviewers = [c for c in comments if c['user']['login']==owner and c['user']['type']=='User'
+                           and c['body'].strip().startswith('/escopo ')]
+              if not reviewers:
+                  raise ValueError('Falta autorização do proprietário para o diff exato')
+              spec=json.loads(reviewers[-1]['body'].strip()[8:])
+              if spec['base']!=base or spec['head']!=head or sorted(paths)!=sorted(spec['files']):
+                  raise ValueError('Base, revisão ou arquivos divergentes')
+              if any(not isinstance(spec[k],str) or not spec[k].strip() for k in ('pedido','evidencia','revisor')):
+                  raise ValueError('Falta pedido, revisão independente ou testes')
+              if spec['revisor'].casefold().strip()==pr['user']['login'].casefold():
+                  raise ValueError('O revisor deve ser independente do autor')
+              if spec['interface'] is not False:
+                  if spec['interface'] is not True or not isinstance(spec['dobra'],str) or not spec['dobra'].strip():
+                      raise ValueError('Declarar a dobra isolada')
+                  if spec['hero'] not in ['protegida','revisada']:
+                      raise ValueError('Declarar tratamento da Hero')
+                  if spec['hero']=='revisada' and not all(spec[k] is True for k in ('movimento','estatica','mobile','desempenho')):
+                      raise ValueError('Falta QA da Hero')
+              return True
+          
+          def main():
+              event=json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+              repo=os.environ['GITHUB_REPOSITORY']
+              number=event.get('number') or event['issue']['number']
+              def api(path,data=None):
+                  req=http.Request('https://api.github.com/repos/'+repo+path,headers={
+                    'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json',
+                    'Content-Type':'application/json'},data=json.dumps(data).encode() if data else None)
+                  with http.urlopen(req,timeout=20) as res: return json.load(res)
+              addr='/pulls/'+str(number)
+              pr=api(addr)
+              if pr['state']!='open': return
+              head=pr['head']['sha']
+              def status(state,msg):
+                  api('/statuses/'+head,dict(state=state,context='SERPA / Escopo',description=msg,
+                      target_url='https://github.com/'+repo+'/actions/runs/'+os.environ['GITHUB_RUN_ID']))
+              status('pending','Conferindo escopo e revisão')
+              try:
+                  def pages(path):
+                      out=[]
+                      for i in range(1,32):
+                          page=api(path+'?per_page=100&page='+str(i))
+                          out.extend(page)
+                          if len(page)<100:return out
+                      raise ValueError('Paginação excedida')
+                  files=pages(addr+'/files')
+                  comments=pages('/issues/'+str(number)+'/comments')
+                  print('base:',pr['base']['sha'],'head:',head,'arquivos:',len(files))
+                  enforce(pr,files,comments,repo.split('/')[0])
+                  now=api(addr)
+                  if any(now[k]['sha']!=pr[k]['sha'] for k in ('head','base')):
+                      raise ValueError('A revisão mudou')
+              except Exception:
+                  status('failure','Sem autorização válida ou diff divergente. Confira o escopo e as evidências.')
+                  raise SystemExit('BLOQUEADO. Exige comentário /escopo do proprietário vinculado à base, head e arquivos exatos.')
+              status('success','Escopo e declaração do proprietário conferidos')
+          
+          if __name__=='__main__':main()
+
